@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>iPhone Mirror</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
+  p { position: fixed; inset: 0; margin: auto; height: 1.5em; text-align: center; color: #c9ced8; font: 15px "Segoe UI", sans-serif; }
+</style>
+<canvas aria-label="iPhone screen"></canvas>
+<p role="status">Waiting for the iPhone picture…</p>
+<script>
+const canvas = document.querySelector('canvas'), note = document.querySelector('p'), ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+const report = text => fetch('log', { method: 'POST', body: text }).catch(() => {});
+const fullscreen = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+addEventListener('dblclick', fullscreen);
+addEventListener('keydown', e => { if (e.key === 'f' || e.key === 'F11') { e.preventDefault(); fullscreen(); } });
+
+// ---- audio: PCM blocks are queued back to back on the audio clock
+const audio = new AudioContext({ sampleRate: 44100, latencyHint: 'interactive' }), gain = audio.createGain();
+gain.connect(audio.destination);
+let playAt = 0, anchor = null, blocks = 0, lowest = 1, skip = 0, sinceCheck = 0;
+function playPcm(ts, bytes) {
+  const n = bytes.byteLength / 4, now = audio.currentTime;
+  if (playAt < now) playAt = now + 0.04;           // start, or recover after a gap
+  // Once a second, drop whatever delay was never needed in that second.
+  lowest = Math.min(lowest, playAt - now); sinceCheck += n / 44100;
+  if (sinceCheck > 1) { if (lowest > 0.08) skip = lowest - 0.05; lowest = 1; sinceCheck = 0; }
+  if (skip > 0 || playAt - now > 0.3) { skip -= n / 44100; return; }
+  const pcm = new Int16Array(bytes.slice().buffer), buffer = audio.createBuffer(2, n, 44100), l = buffer.getChannelData(0), r = buffer.getChannelData(1);
+  for (let i = 0; i < n; i++) { l[i] = pcm[2 * i] / 32768; r[i] = pcm[2 * i + 1] / 32768; }
+  const source = new AudioBufferSourceNode(audio, { buffer });
+  source.connect(gain); source.start(playAt);
+  if (!Number.isNaN(ts)) anchor = { ts, at: playAt };
+  playAt += n / 44100;
+  blocks++;
+}
+// iPhone time of the sound leaving the speakers right now, or null when nothing is playing
+const heard = () => anchor && playAt > audio.currentTime ? anchor.ts + audio.currentTime - (audio.outputLatency || 0) - anchor.at : null;
+
+// ---- video
+let decoder, fast = false, waiting = [], drawn = 0;
+function configure({ codec, fast: f }) {
+  fast = f;
+  if (decoder && decoder.state !== 'closed') decoder.close();
+  decoder = new VideoDecoder({
+    output: frame => waiting.push({ frame, since: performance.now() }),
+    error: e => { report('video decoder: ' + e.message); note.hidden = false; note.textContent = codec.startsWith('hev1')
+      ? 'This browser cannot play Sharp quality. Choose Standard (1080p) in iPhone Mirror.' : 'The picture stopped. Start Screen Mirroring again on the iPhone.'; },
+  });
+  decoder.configure({ codec, optimizeForLatency: true });
+}
+// Turn the window with the phone: same long side, new shape, same centre, kept on screen.
+function fitWindow(w, h) {
+  if (document.fullscreenElement || (outerWidth >= screen.availWidth && outerHeight >= screen.availHeight)) return;
+  const frameW = outerWidth - innerWidth, frameH = outerHeight - innerHeight;
+  const scale = Math.min(Math.max(innerWidth, innerHeight) / Math.max(w, h), (screen.availWidth - frameW) / w, (screen.availHeight - frameH) / h);
+  const width = Math.round(w * scale + frameW), height = Math.round(h * scale + frameH);
+  const clamp = (v, low, room) => Math.round(Math.max(low, Math.min(v, low + room)));
+  const x = clamp(screenX + (outerWidth - width) / 2, screen.availLeft, screen.availWidth - width), y = clamp(screenY + (outerHeight - height) / 2, screen.availTop, screen.availHeight - height);
+  resizeTo(width, height); moveTo(x, y);
+}
+function draw() {
+  requestAnimationFrame(draw);
+  const clock = fast ? null : heard();
+  let show = null;
+  // Hold a picture until its sound is heard, but never for more than 0.3 s.
+  while (waiting.length && (clock === null || waiting[0].frame.timestamp / 1e6 <= clock + 0.008 || performance.now() - waiting[0].since > 300)) {
+    show?.close();
+    show = waiting.shift().frame;
+  }
+  if (!show) return;
+  if (canvas.width !== show.displayWidth || canvas.height !== show.displayHeight) { canvas.width = show.displayWidth; canvas.height = show.displayHeight;
+    fitWindow(canvas.width, canvas.height);
+    report(`showing ${canvas.width}x${canvas.height}`);
+  }
+  ctx.drawImage(show, 0, 0);
+  show.close();
+  note.hidden = true;
+  drawn++;
+}
+draw();
+// Chromium pauses animation frames in a hidden window; keep frames from piling up.
+setInterval(() => { while (document.hidden && waiting.length > 1) waiting.shift().frame.close(); }, 200);
+
+// ---- one stream of [length][type][timestamp][payload] messages
+async function run() {
+  const reader = (await fetch('stream')).body.getReader();
+  let buf = new Uint8Array(1 << 20), used = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (used + value.length > buf.length) { const bigger = new Uint8Array(2 * (used + value.length)); bigger.set(buf.subarray(0, used)); buf = bigger; }
+    buf.set(value, used); used += value.length;
+    let at = 0;
+    const view = new DataView(buf.buffer);
+    while (used - at >= 4 && used - at >= 4 + view.getUint32(at, true)) {
+      const size = view.getUint32(at, true), type = buf[at + 4], ts = view.getFloat64(at + 5, true), data = buf.subarray(at + 13, at + 4 + size);
+      if (type === 3) configure(JSON.parse(new TextDecoder().decode(data)));
+      else if (type === 4) playPcm(ts, data);
+      else if (type === 5) gain.gain.value = ts;
+      else if (decoder?.state === 'configured') decoder.decode(new EncodedVideoChunk({ type: type === 2 ? 'key' : 'delta', timestamp: Math.round(ts * 1e6), data }));
+      at += 4 + size;
+    }
+    buf.copyWithin(0, at, used); used -= at;
+  }
+}
+// For the self-test: what the page really showed and played
+window.stats = () => ({ drawn, blocks, audio: audio.state, lead: playAt - audio.currentTime });
+run().catch(e => report('player: ' + e.message)).finally(() => window.close());
+</script>
+</html>
